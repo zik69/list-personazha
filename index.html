@@ -70,6 +70,9 @@ body{
 .btn{
   -webkit-appearance:none;
   appearance:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
   font-family:inherit;
   font-size:.86rem;
   font-variant:small-caps;
@@ -104,6 +107,46 @@ body{
   text-align:right;
 }
 .save-state.on{ color:#b5c98a; }
+
+.btn .ico{ display:inline-block; min-width:1em; text-align:center; }
+.btn .lbl{ margin-left:.5em; }
+
+@media (max-width:640px){
+  .toolbar{ gap:8px; padding:8px 10px; }
+  .toolbar .btn{ padding:9px 11px; min-width:44px; }
+  .toolbar .btn .lbl{ display:none; }
+  .save-state{ display:none; }
+}
+
+/* ---------- тост ---------- */
+.toast{
+  position:fixed;
+  left:50%;
+  bottom:calc(18px + env(safe-area-inset-bottom));
+  z-index:100;
+  max-width:min(92vw,480px);
+  padding:11px 18px;
+  border-radius:6px;
+  border:1px solid rgba(214,178,102,.5);
+  background:linear-gradient(180deg, rgba(58,39,22,.98), rgba(31,19,10,.98));
+  color:#f1e0b8;
+  font-size:.86rem;
+  line-height:1.4;
+  text-align:center;
+  box-shadow:0 14px 34px rgba(0,0,0,.55);
+  opacity:0;
+  transform:translate(-50%, 14px);
+  pointer-events:none;
+  transition:opacity .18s ease, transform .18s ease;
+}
+.toast.show{ opacity:1; transform:translate(-50%,0); }
+.toast.err{ border-color:rgba(190,90,70,.65); color:#ffd9cb; }
+
+/* подсказка при перетаскивании файла */
+body.dropping .sheet{
+  outline:3px dashed var(--gold-2);
+  outline-offset:-14px;
+}
 
 /* ---------- лист ---------- */
 .page{
@@ -677,11 +720,24 @@ details.ref .ref-body b{ color:#4a3418; }
 <body>
 
 <div class="toolbar">
-  <button class="btn danger" id="btnClear" type="button">✖ Очистить лист</button>
-  <button class="btn" id="btnPrint" type="button">🖨 Печать</button>
+  <button class="btn danger" id="btnClear" type="button" title="Очистить все заполненные поля" aria-label="Очистить все заполненные поля">
+    <span class="ico">✖</span><span class="lbl">Очистить</span>
+  </button>
+  <button class="btn" id="btnSave" type="button" title="Сохранить лист в файл" aria-label="Сохранить лист в файл">
+    <span class="ico">⤓</span><span class="lbl">Сохранить</span>
+  </button>
+  <button class="btn" id="btnLoad" type="button" title="Загрузить лист из файла" aria-label="Загрузить лист из файла">
+    <span class="ico">⤒</span><span class="lbl">Загрузить</span>
+  </button>
+  <button class="btn" id="btnPrint" type="button" title="Печать" aria-label="Печать">
+    <span class="ico">🖨</span><span class="lbl">Печать</span>
+  </button>
   <span class="spacer"></span>
   <span class="save-state" id="saveState"></span>
 </div>
+
+<input type="file" id="fileInput" accept=".json,application/json" hidden>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <div class="page">
   <form class="sheet" id="sheet" autocomplete="off">
@@ -1148,7 +1204,7 @@ details.ref .ref-body b{ color:#4a3418; }
       saveState.textContent = 'сохранено ✓';
       saveState.classList.add('on');
     } catch (err) {
-      saveState.textContent = 'без сохранения';
+      saveState.textContent = 'сохраняйте в файл';
       saveState.classList.remove('on');
     }
   }
@@ -1175,6 +1231,129 @@ details.ref .ref-body b{ color:#4a3418; }
     if (data.inventory && data.inventory.length) renderInventory(data.inventory);
   }
 
+  /* ================= тост ================= */
+
+  var toastEl = $('#toast');
+  var toastTimer = null;
+
+  function toast(msg, isErr) {
+    if (!toastEl) return;
+    toastEl.textContent = msg;
+    toastEl.classList.toggle('err', !!isErr);
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, isErr ? 4500 : 3000);
+  }
+
+  /* ================= файл: сохранить / загрузить ================= */
+
+  function fileNameSafe(s) {
+    return String(s || '')
+      .replace(/[\\/:*?"<>|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 50) || 'без имени';
+  }
+
+  function buildExport() {
+    var data = collect();
+    var nameEl = byName('id_name');
+    return {
+      app: 'ssanaya-character-sheet',
+      version: 1,
+      savedAt: new Date().toISOString(),
+      character: nameEl ? nameEl.value : '',
+      fields: data.fields,
+      inventory: data.inventory
+    };
+  }
+
+  function applyData(obj) {
+    if (!obj || typeof obj !== 'object' || !obj.fields || typeof obj.fields !== 'object') {
+      throw new Error('в файле нет данных листа');
+    }
+    // чистим старый лист, чтобы не смешались два персонажа
+    $$('#sheet input, #sheet textarea').forEach(function (el) { el.value = ''; });
+    $$('#sheet select').forEach(function (el) { el.selectedIndex = 0; });
+
+    Object.keys(obj.fields).forEach(function (n) {
+      var el = byName(n);
+      if (el && typeof obj.fields[n] === 'string') el.value = obj.fields[n];
+    });
+
+    var inv = (obj.inventory && obj.inventory.length) ? obj.inventory : null;
+    renderInventory(inv);
+
+    updateSums();
+    refreshAbilityOptions();
+    persist();
+  }
+
+  function saveToFile() {
+    var data = buildExport();
+    var stamp = new Date().toISOString().slice(0, 10);
+    var fname = 'Лист персонажа — ' + fileNameSafe(data.character) + ' — ' + stamp + '.json';
+    var text = JSON.stringify(data, null, 2);
+    var blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+    toast('Файл сохранён: ' + fname);
+  }
+
+  function readSheetFile(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var obj = JSON.parse(String(reader.result));
+        applyData(obj);
+        toast('Лист загружен' + (obj.character ? ': ' + obj.character : ''));
+      } catch (err) {
+        toast('Не удалось прочитать файл: ' + (err.message || 'ошибка'), true);
+      }
+    };
+    reader.onerror = function () { toast('Не удалось прочитать файл', true); };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  $('#btnSave').addEventListener('click', saveToFile);
+
+  var fileInput = $('#fileInput');
+  $('#btnLoad').addEventListener('click', function () {
+    fileInput.value = '';
+    fileInput.click();
+  });
+  fileInput.addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0];
+    readSheetFile(f);
+  });
+
+  // перетащить файл прямо на лист
+  ['dragenter', 'dragover'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) {
+      if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types, 'Files') !== -1) {
+        e.preventDefault();
+        document.body.classList.add('dropping');
+      }
+    });
+  });
+  ['dragleave', 'drop'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) {
+      if (ev === 'drop') e.preventDefault();
+      document.body.classList.remove('dropping');
+    });
+  });
+  document.addEventListener('drop', function (e) {
+    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) readSheetFile(f);
+  });
+
   /* ================= очистка ================= */
 
   var btnClear = $('#btnClear');
@@ -1182,7 +1361,6 @@ details.ref .ref-body b{ color:#4a3418; }
 
   function disarm() {
     btnClear.classList.remove('armed');
-    btnClear.textContent = '✖ Очистить лист';
     clearTimeout(disarmTimer);
   }
 
@@ -1205,10 +1383,11 @@ details.ref .ref-body b{ color:#4a3418; }
   btnClear.addEventListener('click', function () {
     if (btnClear.classList.contains('armed')) {
       doClear();
+      toast('Лист очищен');
       return;
     }
     btnClear.classList.add('armed');
-    btnClear.textContent = 'Точно очистить? Нажмите ещё раз';
+    toast('Нажмите ✖ ещё раз, чтобы стереть весь лист');
     clearTimeout(disarmTimer);
     disarmTimer = setTimeout(disarm, 5000);
   });
@@ -1332,9 +1511,21 @@ details.ref .ref-body b{ color:#4a3418; }
 
   init();
 
+  /* ================= офлайн-режим ================= */
+
+  // страница самодостаточна (нет внешних шрифтов, картинок и запросов),
+  // сервис-воркер лишь кладёт её в кэш, чтобы адрес открывался без сети
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('sw.js').catch(function () { /* не критично */ });
+    });
+  }
+
   // отладочный крючок для проверки страницы
   window.__sheet = {
     collect: collect,
+    buildExport: buildExport,
+    applyData: applyData,
     count: function () {
       return {
         abilities: $$('.abil-item').length,
